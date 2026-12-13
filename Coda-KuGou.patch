@@ -1,0 +1,75 @@
+--- a/Sources/Coda/Core/Player/PlayerService.swift
++++ b/Sources/Coda/Core/Player/PlayerService.swift
+@@ -2173,6 +2173,72 @@
+             return
+         }
+         itemRetryGeneration = generation
++        // Coda iOS compatibility patch. A valid KuGou stream may fail the
++        // incremental AudioFileStream parser before the first sample.
++        // itemRetryGeneration above bounds this path to once per selection.
++        if track.provider.rawValue == "kugou", !isTrial, !connectivity,
++           let remote = remoteURL, ["https", "http"].contains(remote.scheme?.lowercased() ?? ""),
++           StreamAttempts.playsAsWholeFile(error) {
++            let gate = engineInstallationID
++            let position = progress > 1 ? progress : 0
++            let canLower = servedQuality != AudioQuality.standard.rawValue
++            isBuffering = true
++            Task { @MainActor in
++                guard generation == resolveGeneration, gate == engineInstallationID,
++                      currentTrack?.id == track.id else { return }
++                PlaybackDiagnostics.note("kg-recovery: retry complete file")
++                let local: URL?
++                do {
++                    local = try await WholeFileDownload.fetch(remote)
++                } catch {
++                    local = nil
++                    PlaybackDiagnostics.note("kg-recovery: complete file unavailable")
++                }
++                guard generation == resolveGeneration, gate == engineInstallationID,
++                      currentTrack?.id == track.id else { return }
++                if let local {
++                    // Own this load's onFailure callback, as openResolvedSource does.
++                    openingExternalGeneration = generation
++                    let result = await installResolvedAsset(AVURLAsset(url: local), for: track,
++                        generation: generation, durationMS: durationMS, resumeAt: position)
++                    if openingExternalGeneration == generation { openingExternalGeneration = nil }
++                    guard case .failed = result, generation == resolveGeneration,
++                          currentTrack?.id == track.id else { return }
++                    clearEngine()
++                    releaseCurrentPlaybackResources()
++                }
++                let nextGate = engineInstallationID
++                if canLower {
++                    isBuffering = true
++                    do {
++                        let data = try await MusicLibrary.preferredSongURL(
++                            id: track.id, quality: .standard, alwaysHighest: false)
++                        guard generation == resolveGeneration, nextGate == engineInstallationID,
++                              currentTrack?.id == track.id else { return }
++                        if let data, data.freeTrialInfo == nil, let address = data.url,
++                           let alternate = track.playbackURL(address), alternate != remote,
++                           ["https", "http"].contains(alternate.scheme?.lowercased() ?? ""),
++                           !ContentDecryption.isEncrypted(alternate) {
++                            PlaybackDiagnostics.note("kg-recovery: retry alternate standard request")
++                            servedQuality = data.resolvedAudioQuality?.rawValue ?? data.level
++                            reportingBitrate = data.br > 0 ? data.br / 1000 : nil
++                            streamOrigin.bestFor = nil
++                            _ = await loadResolvedURL(track, url: alternate, durationMS: data.time,
++                                                      generation: generation, resumeAt: position)
++                            return
++                        }
++                    } catch {
++                        PlaybackDiagnostics.note("kg-recovery: alternate unavailable")
++                    }
++                }
++                guard generation == resolveGeneration, nextGate == engineInstallationID,
++                      currentTrack?.id == track.id else { return }
++                isBuffering = false
++                openAnotherSource(track, generation: generation, reason: error,
++                                  requiresActivePlayback: false, resumeAt: position)
++            }
++            return
++        }
+         let twin = remoteURL.flatMap { url in
+             error.flatMap { NeteaseCDNHost.failover(from: url, after: $0) }
+         }

@@ -1,0 +1,64 @@
+name: Coda iOS playback compatibility build
+on:
+  push:
+    branches: ['build/coda-ios-016-kg1']
+    paths: ['.github/workflows/coda-ios-kg.yml', 'Coda-KuGou.patch']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Wow-CaiCai/Coda
+          ref: 575e3643f752dd57f2a50dbded71237a168fd890
+          path: upstream
+          persist-credentials: false
+      - name: Patch and build iOS
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then unset DEVELOPER_DIR; fi
+          xcodebuild -version
+          test "$(git hash-object Sources/Coda/Core/Player/PlayerService.swift)" = f8f0dfd8593aab3c3db10b64590e8195f84cc3a5
+          git apply --check ../Coda-KuGou.patch
+          git apply ../Coda-KuGou.patch
+          git diff --check
+          xcrun swiftc -frontend -parse Sources/Coda/Core/Player/PlayerService.swift
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=0.1.6 CURRENT_PROJECT_VERSION=102 \
+            build > "$RUNNER_TEMP/build.txt" 2>&1 || {
+              grep -E 'error:|fatal:|BUILD FAILED' "$RUNNER_TEMP/build.txt" | head -60 || true
+              tail -35 "$RUNNER_TEMP/build.txt"
+              exit 1
+            }
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          plutil -lint "$APP/Info.plist"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          xcrun lipo -verify_arch arm64 "$APP/$EXE"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          cd "$RUNNER_TEMP/payload"
+          zip -qry "$GITHUB_WORKSPACE/Coda-iOS-0.1.6-KG1.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          unzip -tq Coda-iOS-0.1.6-KG1.ipa
+          shasum -a 256 Coda-iOS-0.1.6-KG1.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-0.1.6-KG1
+          path: Coda-iOS-0.1.6-KG1.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
